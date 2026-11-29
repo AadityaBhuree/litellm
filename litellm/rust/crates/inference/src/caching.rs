@@ -41,15 +41,29 @@ pub struct CacheRequest {
 
 impl CacheRequest {
     pub fn from_wire(identity: ProviderIdentity, wire: Option<&WireRequest>) -> Self {
+        match wire {
+            Some(wire) => Self::sent(identity, &wire.url, &wire.headers, &wire.body),
+            None => Self {
+                input: Value::Null,
+                identity,
+            },
+        }
+    }
+
+    /// The request sent to `url` with `headers` and `body`.
+    pub fn sent(
+        identity: ProviderIdentity,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Self {
         Self {
-            input: wire.map_or(Value::Null, |wire| {
-                serde_json::json!({
-                    "provider": identity.provider,
-                    "model": identity.model,
-                    "url": wire.url,
-                    "headers": wire.headers,
-                    "body": wire.body,
-                })
+            input: serde_json::json!({
+                "provider": identity.provider,
+                "model": identity.model,
+                "url": url,
+                "headers": headers,
+                "body": body,
             }),
             identity,
         }
@@ -251,6 +265,21 @@ pub struct CallCache<P> {
 }
 
 impl<P: StreamCachable> CallCache<P> {
+    /// A cache for a call whose request is only built when the cache is on for it.
+    pub fn built<E>(
+        cache: Option<&ScopedCache>,
+        policy: CachePolicy,
+        request: impl FnOnce() -> Result<CacheRequest, E>,
+    ) -> Result<Self, E> {
+        match cache.filter(|_| policy.is_enabled()) {
+            Some(cache) => Ok(Self::new(Some(cache), policy, request()?)),
+            None => Ok(Self {
+                session: None,
+                protocol: PhantomData,
+            }),
+        }
+    }
+
     pub fn new(cache: Option<&ScopedCache>, policy: CachePolicy, request: CacheRequest) -> Self {
         let session = cache.and_then(|cache| {
             if !policy.is_enabled() {
