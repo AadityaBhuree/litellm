@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CallType, Checked, Error, Gateway, JsonObject,
+    CallType, Checked, ClientBody, Error, Gateway, JsonObject,
     error::ErrorFormat,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
@@ -48,6 +48,7 @@ const OPENROUTER_API_HEADERS: [&str; 2] = [
 ];
 const ANTHROPIC_API_HEADER_PROVIDERS: &str =
     "anthropic,bedrock,bedrock_mantle,vertex_ai,azure_ai,openrouter,deepseek";
+const MESSAGES: &str = "messages";
 const TOOLS: &str = "tools";
 const VERTEX_AI: &str = "vertex_ai";
 /// The keys a request sets its own messages settings by. Python reads them from the call's kwargs
@@ -57,7 +58,8 @@ pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "additional_drop_params"
 pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage";
 
 pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
-    if let Ok(JsonObject(body)) = &body {
+    let body = body.map(|JsonObject(body)| ClientBody::new(body));
+    if let Ok(body) = &body {
         let max_base64_length = call.gateway.max_base64_length_for_logging;
         record::write(|entries| {
             entries
@@ -65,10 +67,7 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
                 .record_request_body(body, max_base64_length)
         });
     }
-    serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        MessagesAttempt::new(&call, body)
-    })
-    .await
+    serve::run(&call, body, |body| MessagesAttempt::new(&call, body)).await
 }
 
 /// Where a Messages stream names its model: the `message_start` event, the first one that is
@@ -96,18 +95,22 @@ fn message_start(data: &str, model: &str) -> Stamp {
 struct MessagesAttempt<'a, H> {
     gateway: &'a Gateway<H>,
     route: MessagesRoute,
-    body: Map<String, Value>,
+    body: ClientBody,
     headers: &'a HeaderMap,
     forwarded_headers: Option<&'a Map<String, Value>>,
     policy: CachePolicy,
 }
 
 impl<'a, H: Host> MessagesAttempt<'a, H> {
-    fn new(call: &'a Call<H>, body: Map<String, Value>) -> Result<Self, Error> {
+    fn new(call: &'a Call<H>, body: ClientBody) -> Result<Self, Error> {
         let gateway = &*call.gateway;
         let (body, cache_options) = crate::caching::prepare(&call.identity, &call.headers, body)?;
         let route = gateway.messages.clone();
-        let route = match gateway.cache.as_ref().filter(|cache| cache.takes(&body)) {
+        let route = match gateway
+            .cache
+            .as_ref()
+            .filter(|cache| cache.takes(body.fields()))
+        {
             Some(cache) => route.with_cache(litellm_cache_response::ScopedCache::new(
                 cache.service.clone(),
                 cache_options.scope,
@@ -178,7 +181,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     type Output = Streamed<Messages>;
 
     fn prompt(&self) -> Option<Prompt<'_>> {
-        Some(Prompt::Messages(&self.body))
+        Some(Prompt::Messages(self.body.fields()))
     }
 
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
@@ -199,14 +202,15 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             timeout: routing::timeout(
                 deployment,
                 attempt.timeout,
-                <Self as Endpoint>::is_streaming(&self.body),
+                <Self as Endpoint>::is_streaming(self.body.fields()),
                 shaping.settings.request_timeout(),
             ),
             extra_headers: self.forwarded_headers.cloned(),
             ..project(
                 deployment,
                 shaping,
-                routing::attempt_body(&self.body, attempt),
+                routing::attempt_body(self.body.fields(), attempt),
+                sends_its_messages(&self.body, attempt),
                 self.headers,
                 self.gateway.max_base64_length_for_logging,
             )?
@@ -302,10 +306,21 @@ fn shaping(
     }
 }
 
+/// The client's `body` when the attempt sends its messages, which a fallback target's params
+/// can replace.
+fn sends_its_messages<'a>(body: &'a ClientBody, attempt: &Attempt) -> Option<&'a ClientBody> {
+    let replaced = attempt
+        .params
+        .as_ref()
+        .is_some_and(|params| params.contains_key(MESSAGES));
+    (!replaced && body.fields().contains_key(MESSAGES)).then_some(body)
+}
+
 fn project(
     deployment: &Deployment,
     deployment_shaping: MessagesShaping,
     body: Map<String, Value>,
+    client: Option<&ClientBody>,
     headers: &HeaderMap,
     max_base64_length: usize,
 ) -> Result<MessagesCall, Error> {
@@ -327,6 +342,7 @@ fn project(
     record::write(|entries| {
         entries.logged_request.record_attempt_body(
             &body,
+            client,
             &shaping.settings.additional_drop_params,
             shaping.settings.reasoning_auto_summary,
             max_base64_length,
